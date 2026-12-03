@@ -120,7 +120,7 @@ const ANSWER_CANDIDATE_QUESTION_TOOL = {
     properties: {
       answer: {
         type: "string",
-        description: "Your answer, natural and conversational, grounded strictly in the provided company information.",
+        description: "A SHORT draft answer (1-3 sentences), grounded strictly in the provided company information.",
       },
     },
     required: ["answer"],
@@ -139,8 +139,21 @@ const OPEN_QA_PROMPT_WITH_COMMITMENT = "Before we wrap up — do you have any qu
 const OPEN_QA_FOLLOWUP_PROMPT = "Do you have any other questions for me?";
 // Circuit breaker only, same philosophy as SAFETY_MAX_FOLLOWUPS_PER_EPIC — open Q&A is meant to
 // run as long as the candidate has real questions, this just prevents it running forever.
-const MAX_QA_ROUNDS = 5;
-const MAX_COMMITMENT_QA_ROUNDS = 3;
+// Counts ANSWERED questions only (not evaluations), so a question split by a pause or a stray
+// noise segment can't use up the allowance.
+const QA_IDLE_NUDGE_MS = 10000;
+// Unanswered "any other questions?" nudges before the Q&A is treated as finished.
+const MAX_QA_NUDGES = 2;
+const MAX_QA_ROUNDS = 8;
+const MAX_COMMITMENT_QA_ROUNDS = 6;
+// A candidate turn that reads as a real question. Used to catch the model wrongly ending a Q&A
+// ("conclude") when the candidate actually asked something.
+const QUESTION_LIKE = /\?|^\s*(?:who|what|when|where|why|how|which|can|could|would|will|do|does|did|is|are|am|should|tell me|explain)\b/i;
+const NEGATIVE_ONLY = /^\s*(?:no+|nope|nah|not really|none|nothing|that's (?:all|it)|i'm (?:good|fine|all set)|i am (?:good|fine)|all good|no questions|no,? thank(?:s| you)|that makes sense|makes sense|got it|okay|ok|sounds good)[\s.!,]*$/i;
+function looksLikeQuestion(text: string): boolean {
+  const t = text.trim();
+  return t.split(/\s+/).length >= 4 && !NEGATIVE_ONLY.test(t) && QUESTION_LIKE.test(t);
+}
 
 // Phase 1 commitment Q&A. Deliberately DIFFERENT tool names from the phase 3 company Q&A, so a
 // tool call that finishes generating after its phase has ended is unambiguous: it's stale and
@@ -155,7 +168,7 @@ const ANSWER_COMMITMENT_QUESTION_TOOL = {
     properties: {
       answer: {
         type: "string",
-        description: "Your answer, natural and conversational, grounded strictly in the provided commitment-model information (or a brief deflection if the question wasn't about it).",
+        description: "A SHORT draft answer (1-3 sentences), grounded strictly in the provided commitment-model information (or a brief deflection if the question wasn't about it).",
       },
     },
     required: ["answer"],
@@ -188,7 +201,7 @@ const SAFETY_MAX_FOLLOWUPS_PER_EPIC = 3;
 // A segment that ends like a finished sentence waits less; one that trails off (no closing
 // punctuation, a comma/ellipsis, a dangling "and"/"um", or just a filler like "let me think")
 // is treated as the candidate still working it out.
-const COMPLETE_PAUSE_MS = 2500;
+const COMPLETE_PAUSE_MS = 3000;
 const INCOMPLETE_PAUSE_MS = 5000;
 const QA_COMPLETE_PAUSE_MS = 1500;
 const FILLER_ONLY = /^(?:(?:um+|uh+|er+|hmm+|well|so|okay|ok|like|let me think|give me a (?:sec|second|moment|minute)|one (?:sec|second|moment)|how do i (?:put|say) (?:this|it))[\s,.…-]*)+$/i;
@@ -260,6 +273,8 @@ export default function VoiceIntake() {
   const aiAudioCtxRef = useRef<AudioContext | null>(null);
   const aiAnalyserRef = useRef<AnalyserNode | null>(null);
   const aiAudioLevelRef = useRef(0);
+  // Diagnostic: loudest AI audio actually received by the browser since the current AI turn began.
+  const aiPeakLevelRef = useRef(0);
   const aiAudioMonitorFrameRef = useRef<number>(0);
   const previewRef = useRef<HTMLVideoElement | null>(null);
   const previewStreamRef = useRef<MediaStream | null>(null);
@@ -288,6 +303,17 @@ export default function VoiceIntake() {
   }
   const qaRoundsRef = useRef(0);
   const commitmentQaRoundsRef = useRef(0);
+  // Everything the candidate said since the last Q&A decision, and the text of the turn being decided.
+  const qaTurnTextRef = useRef("");
+  const decidedTurnTextRef = useRef("");
+  const qaConcludeOverrideRef = useRef(false);
+  // Idle nudge after a Q&A answer: only spoken if the candidate stays silent.
+  const nudgeTimerRef = useRef<number | null>(null);
+  const qaNudgesRef = useRef(0);
+  // True while the candidate is mid-speech (speech_started .. speech_stopped). No answer is ever
+  // judged finished while this is set.
+  const userSpeakingNowRef = useRef(false);
+  const userSpeechStartMsRef = useRef(0);
   const qaGroundingTextRef = useRef("");
   // Both sides of the call in arrival order, built from the Realtime transcript events —
   // `answersRef` only holds the candidate's replies keyed by question.
@@ -503,6 +529,7 @@ export default function VoiceIntake() {
         if (!aiAnalyserRef.current) return;
         aiAnalyserRef.current.getByteFrequencyData(data);
         aiAudioLevelRef.current = data.reduce((a, b) => a + b, 0) / data.length;
+        if (aiAudioLevelRef.current > aiPeakLevelRef.current) aiPeakLevelRef.current = aiAudioLevelRef.current;
         aiAudioMonitorFrameRef.current = requestAnimationFrame(tick);
       }
       tick();
@@ -627,6 +654,11 @@ export default function VoiceIntake() {
         setPhase("intro");
         qaRoundsRef.current = 0;
         commitmentQaRoundsRef.current = 0;
+        qaTurnTextRef.current = "";
+        decidedTurnTextRef.current = "";
+        qaConcludeOverrideRef.current = false;
+        qaNudgesRef.current = 0;
+        userSpeakingNowRef.current = false;
         conversationRef.current = [];
         clearEvalTimer();
         hasPendingAnswerRef.current = false;
@@ -660,7 +692,15 @@ export default function VoiceIntake() {
         // Session-level: tools are always available and REQUIRED after every candidate turn.
         dc.send(JSON.stringify({
           type: "session.update",
-          session: { type: "realtime", instructions: sessionInstructions, tools: INTERVIEW_TOOLS, tool_choice: "required" },
+          session: {
+            type: "realtime",
+            instructions: sessionInstructions,
+            tools: INTERVIEW_TOOLS,
+            tool_choice: "required",
+            // This page owns turn-taking (mic is closed while the AI speaks, create_response is
+            // off), so the server must never cancel the AI mid-sentence on detected sound.
+            audio: { input: { turn_detection: { type: "server_vad", create_response: false, interrupt_response: false } } },
+          },
         }));
 
         // Clear any mic audio buffered during connection to prevent VAD from cancelling the greeting
@@ -756,6 +796,8 @@ export default function VoiceIntake() {
             return;
           }
           if (type === "response.created") {
+            aiPeakLevelRef.current = 0;
+            if (nudgeTimerRef.current != null) { window.clearTimeout(nudgeTimerRef.current); nudgeTimerRef.current = null; }
             responseInProgressRef.current = true;
             // The AI is taking its turn, so any answer still waiting on a pause timer is moot.
             clearEvalTimer();
@@ -774,6 +816,15 @@ export default function VoiceIntake() {
             // sendAckThenQuestion all set this false), true means it was a silent tool-decision
             // turn with no audio at all.
             const wasSpokenTurn = !expectingToolCallRef.current;
+            if (wasSpokenTurn) {
+              const el = audioElRef.current;
+              window.setTimeout(() => console.debug("[intake] audio check (3s after turn):", {
+                peakLevelReceived: Math.round(aiPeakLevelRef.current * 10) / 10,
+                elPaused: el?.paused, elMuted: el?.muted, elVolume: el?.volume, elReady: el?.readyState,
+                aiCtx: aiAudioCtxRef.current?.state,
+              }), 3000);
+            }
+            console.debug("[intake] response.done:", { phase: phaseRef.current, spoken: wasSpokenTurn, status: msg?.response?.status, reason: msg?.response?.status_details?.reason || msg?.response?.status_details?.type || null });
             responseInProgressRef.current = false;
             greetedRef.current = true;
             // Remember what the commitment phases added to the conversation so it can be dropped
@@ -810,10 +861,19 @@ export default function VoiceIntake() {
                 // Whatever was just spoken in the commitment Q&A (the opening question, or an
                 // answer) has genuinely finished — Continue is safe to use again now, not before.
                 if (phaseRef.current === "commitment_qa") setCommitmentBusy(false);
+                armQaIdleNudge();
               });
             } else {
-              micBlockedForAiRef.current = false;
-              applyMicEnabledState();
+              // A silent decision turn that is about to be followed by a spoken Q&A answer must NOT
+              // open the mic first: any sound in that gap lets the server cut the answer's audio.
+              // The mic reopens once the answer has been spoken (sendAnswerThenPrompt).
+              const pendingFn = Array.isArray(msg?.response?.output) ? msg.response.output.find((o: any) => o?.type === "function_call") : null;
+              const answerFollows = (pendingFn?.name === "answer_commitment_question" && phaseRef.current === "commitment_qa")
+                || (pendingFn?.name === "answer_candidate_question" && phaseRef.current === "company_qa");
+              if (!answerFollows) {
+                micBlockedForAiRef.current = false;
+                applyMicEnabledState();
+              }
             }
             const outputs: any[] = Array.isArray(msg?.response?.output) ? msg.response.output : [];
             const fnCall = outputs.find((o) => o?.type === "function_call");
@@ -822,6 +882,7 @@ export default function VoiceIntake() {
               pendingKindRef.current = null;
               handleFunctionCall(fnCall);
             } else if (expectingToolCallRef.current) {
+              console.debug("[intake] decision turn returned NO tool call; phase:", phaseRef.current, msg?.response?.status, msg?.response?.status_details);
               expectingToolCallRef.current = false;
               const kind = pendingKindRef.current;
               pendingKindRef.current = null;
@@ -833,6 +894,7 @@ export default function VoiceIntake() {
             setAiSpeaking(false);
             const aiText = String(msg?.transcript || "").trim();
             if (aiText) conversationRef.current.push({ role: "ai", text: aiText, ts: Date.now(), phase: phaseRef.current });
+            if (aiText) console.debug("[intake] AI said:", aiText);
           }
 
           // Track how long the candidate actually spoke this turn (first speech_started to
@@ -848,7 +910,14 @@ export default function VoiceIntake() {
           // recorded immediately, but the decision (advance / follow up) only runs once the
           // candidate has stayed quiet long enough for the sentence to look finished —
           // see answerPauseMs.
-          if (type === "input_audio_buffer.speech_started") clearEvalTimer();
+          if (type === "input_audio_buffer.speech_started") {
+            userSpeakingNowRef.current = true;
+            userSpeechStartMsRef.current = Date.now();
+            qaNudgesRef.current = 0;
+            clearEvalTimer();
+            if (nudgeTimerRef.current != null) { window.clearTimeout(nudgeTimerRef.current); nudgeTimerRef.current = null; }
+          }
+          if (type === "input_audio_buffer.speech_stopped") userSpeakingNowRef.current = false;
           if (type === "input_audio_buffer.speech_stopped" && hasPendingAnswerRef.current) {
             armEvaluation(lastSegmentTextRef.current);
           }
@@ -871,6 +940,7 @@ export default function VoiceIntake() {
             // conversation above but never recorded or acted on.
             const phase = phaseRef.current;
             if (phase !== "commitment_qa" && phase !== "interview" && phase !== "company_qa") return;
+            const inQaPhase = phase === "commitment_qa" || phase === "company_qa";
             if (!text || responseInProgressRef.current) {
               // Nothing to record (noise / mid-response) — but a pending answer's timer was
               // cleared by speech_started, so make sure it still gets re-armed.
@@ -894,6 +964,7 @@ export default function VoiceIntake() {
                 return next;
               });
             }
+            if (inQaPhase) qaTurnTextRef.current = `${qaTurnTextRef.current} ${text}`.trim();
             hasPendingAnswerRef.current = true;
             lastSegmentTextRef.current = text;
             armEvaluation(text);
@@ -902,11 +973,21 @@ export default function VoiceIntake() {
       };
 
       // Timer lives here (not in onmessage) so it can call the request* helpers below.
+      // True while the candidate is mid-speech. A stuck flag (a lost speech_stopped event) expires.
+      function candidateIsSpeaking() {
+        return userSpeakingNowRef.current && Date.now() - userSpeechStartMsRef.current < 30000;
+      }
+
       function armEvaluation(lastText: string) {
         clearEvalTimer();
         if (!hasPendingAnswerRef.current) return;
+        // Mid-speech: do nothing now — speech_stopped re-arms this with the pause that follows.
+        // (A transcript for an EARLIER sentence can finish while the next one is being spoken;
+        // arming a timer then is what let the AI jump in on a candidate who was still talking.)
+        if (candidateIsSpeaking()) return;
         let retries = 0;
         const fire = () => {
+          if (candidateIsSpeaking()) { evalTimerRef.current = null; return; }
           // Wait for any audio segment still being transcribed (bounded, so a lost event
           // can't wedge the session).
           if (pendingTranscriptsRef.current.size > 0 && retries++ < 5) {
@@ -926,6 +1007,7 @@ export default function VoiceIntake() {
       function evaluateAnswer() {
         if (responseInProgressRef.current) return;
         const phase = phaseRef.current;
+        if (phase === "commitment_qa" || phase === "company_qa") console.debug("[intake] evaluating Q&A turn:", { phase, heard: qaTurnTextRef.current });
 
         if (phase === "commitment_qa") {
           // Same principle as company Q&A: no duration/elaboration logic — a short "no" ends
@@ -1044,13 +1126,46 @@ export default function VoiceIntake() {
         }));
       }
 
-      // Speaks a Q&A answer, then the follow-up prompt. The answer was written by the model in
-      // a tool call and is spoken in a second turn; wrapping the combined text in "say exactly
-      // and only" proved fragile (quotes, longer answers) — the model could speak just the
-      // closing question. Here the answer is the thing to say and the prompt is appended.
-      function sendAnswerThenPrompt(answer: string, prompt: string) {
+      // Speaks a Q&A answer, then OPENS THE MIC and listens. The follow-up question ("any other
+      // questions?") is only spoken if the candidate stays silent for a while — repeating it
+      // straight after every answer, with the mic shut the whole time, made the AI feel like it
+      // wasn't listening.
+      // The spoken answer is generated HERE, from the grounding, in the same turn it is voiced.
+      // Having the tool call write the answer and then asking a small model to recite it
+      // word-for-word did not hold: it summarised or reworded long answers, so the candidate
+      // heard something other than what had been generated. The tool-call `answer` is only a
+      // draft to steer this turn.
+      // If the candidate says nothing for a while after the AI finishes in a Q&A phase, ask once
+      // more whether they have other questions. After MAX_QA_NUDGES unanswered nudges the Q&A is
+      // treated as finished (same as "no") so a silent candidate can't stall the call.
+      function armQaIdleNudge() {
+        const ph = phaseRef.current;
+        if (ph !== "commitment_qa" && ph !== "company_qa") return;
+        if (nudgeTimerRef.current != null) window.clearTimeout(nudgeTimerRef.current);
+        nudgeTimerRef.current = window.setTimeout(() => {
+          nudgeTimerRef.current = null;
+          if (phaseRef.current !== ph || responseInProgressRef.current || hasPendingAnswerRef.current || candidateIsSpeaking()) return;
+          if (qaNudgesRef.current >= MAX_QA_NUDGES) {
+            if (ph === "commitment_qa") enterInterviewPhase(); else startClosing();
+            return;
+          }
+          qaNudgesRef.current += 1;
+          if (ph === "commitment_qa") setCommitmentBusy(true);
+          sendScriptedResponse(ph === "commitment_qa" ? COMMITMENT_QUESTIONS_FOLLOWUP_PROMPT : OPEN_QA_FOLLOWUP_PROMPT);
+        }, QA_IDLE_NUDGE_MS);
+      }
+
+      function sendAnswerThenPrompt(draft: string, prompt: string, grounding: string) {
         const channel = dcRef.current;
         if (!channel || responseInProgressRef.current) return;
+        const phaseAtAnswer = phaseRef.current;
+        postScriptedActionRef.current = () => {
+          if (phaseRef.current !== phaseAtAnswer) return;
+          micBlockedForAiRef.current = false;
+          applyMicEnabledState();
+          if (phaseAtAnswer === "commitment_qa") setCommitmentBusy(false);
+          armQaIdleNudge();
+        };
         responseInProgressRef.current = true;
         expectingToolCallRef.current = false;
         pendingKindRef.current = null;
@@ -1060,7 +1175,15 @@ export default function VoiceIntake() {
         channel.send(JSON.stringify({
           type: "response.create",
           response: {
-            instructions: `Answer the candidate's question by saying the answer below out loud, in natural spoken words. Keep every fact and number in it — do not shorten it, skip it, or add anything new. Then, right after the answer, say exactly this and nothing more: "${prompt}"\n\nANSWER:\n${answer}\n\n${ENGLISH_REMINDER}`,
+            instructions: `Answer the candidate's most recent question out loud, in 2 to 4 short, natural spoken sentences. Use ONLY the information below and never invent facts; if it doesn't cover the question, say so briefly. A draft answer is provided as a guide — use its substance, but keep it short and conversational. Do not ask the candidate anything and do not add a closing question; stop after answering.
+
+INFORMATION:
+${grounding}
+
+DRAFT:
+${draft}
+
+${ENGLISH_REMINDER}`,
             tool_choice: "none",
           },
         }));
@@ -1107,27 +1230,40 @@ export default function VoiceIntake() {
         }));
       }
 
-      // Phase 3 — Fluke Games Q&A. Grounded ONLY in the public company snapshot, plus the
-      // commitment-model info when that phase was enabled for this interview.
+      // Phase 3 grounding: the context's own Background Info (company/role context the admin
+      // wrote), the public company snapshot, and the commitment-model info when that phase was
+      // enabled for this interview. Nothing else — never internal content.
+      function buildCompanyQaGrounding(): string {
+        return [
+          ctx?.backgroundInfo?.trim() ? `About this role and company (from the interview's background info):\n${ctx.backgroundInfo.trim()}` : "",
+          qaGroundingTextRef.current ? `Company information:\n${qaGroundingTextRef.current}` : "",
+          ctx?.commitmentModalEnabled ? `Commitment model information:\n${COMMITMENT_INFO_TEXT}` : "",
+        ].filter(Boolean).join("\n\n");
+      }
+
+      // Phase 3 — Fluke Games Q&A.
       function requestOpenQaDecision() {
         const channel = dcRef.current;
         if (!channel || responseInProgressRef.current) return;
         responseInProgressRef.current = true;
         expectingToolCallRef.current = true;
         pendingKindRef.current = "decision";
-        qaRoundsRef.current += 1;
-        const safetyReached = qaRoundsRef.current > MAX_QA_ROUNDS;
-        const grounding = [
-          qaGroundingTextRef.current ? `Company information:\n${qaGroundingTextRef.current}` : "",
-          ctx?.commitmentModalEnabled ? `Commitment model information:\n${COMMITMENT_INFO_TEXT}` : "",
-        ].filter(Boolean).join("\n\n");
+        const safetyReached = qaRoundsRef.current >= MAX_QA_ROUNDS;
+        if (!qaConcludeOverrideRef.current) { decidedTurnTextRef.current = qaTurnTextRef.current; qaTurnTextRef.current = ""; }
+        const grounding = buildCompanyQaGrounding();
+        console.debug("[intake] phase 3 grounding chars:", {
+          backgroundInfo: ctx?.backgroundInfo?.trim().length || 0,
+          publicSnapshot: qaGroundingTextRef.current.length,
+          commitment: ctx?.commitmentModalEnabled ? COMMITMENT_INFO_TEXT.length : 0,
+          round: qaRoundsRef.current + 1,
+        });
         channel.send(JSON.stringify({
           type: "response.create",
           response: {
             instructions: safetyReached
               ? `The candidate has asked several questions already — it's time to wrap up. Call conclude_qa now regardless of what they just said.`
-              : `The candidate just responded to being asked if they have any questions for you. If they asked a real question, call answer_candidate_question and answer it using ONLY this information — never invent facts beyond it: ${grounding || "(No additional company information is available. If you can't answer from general public knowledge of Fluke Games, say politely that a team member will follow up with details.)"} If they asked about something the information doesn't cover, say politely that a team member will follow up with details. If they said no, declined, or gave any closing/negative response, call conclude_qa. ${ENGLISH_REMINDER}`,
-            tools: safetyReached ? [CONCLUDE_QA_TOOL] : OPEN_QA_TOOLS,
+              : `The candidate just responded to being asked if they have any questions for you. Your default is to ANSWER: if they asked ANY question (even a partial or awkwardly worded one), call answer_candidate_question and answer it using ONLY this information — never invent facts beyond it: ${grounding || "(No additional company information is available. If you can't answer from general public knowledge of Fluke Games, say politely that a team member will follow up with details.)"} If they asked about something the information doesn't cover, say politely that a team member will follow up with details. Call conclude_qa ONLY if their whole reply is clearly a no / decline / closing remark with no question in it. ${ENGLISH_REMINDER}`,
+            tools: safetyReached ? [CONCLUDE_QA_TOOL] : qaConcludeOverrideRef.current ? [ANSWER_CANDIDATE_QUESTION_TOOL] : OPEN_QA_TOOLS,
             tool_choice: "required",
           },
         }));
@@ -1141,7 +1277,10 @@ export default function VoiceIntake() {
         const isLast = idx === COMMITMENT_STEPS.length - 1;
         const narration = COMMITMENT_STEPS[idx].narration;
         postScriptedActionRef.current = isLast ? askCommitmentQuestions : () => narrateCommitmentStep(idx + 1);
-        sendNaturalResponse(narration);
+        // Verbatim, never paraphrased: these steps carry exact figures (5%, 2.5%, 50/71/93 FGC) and
+        // a paraphrase by an "interviewer" persona is where invented facts and question-shaped
+        // phrasing came from.
+        sendScriptedResponse(narration);
       }
 
       // Narration done: the AI opens the commitment-only Q&A and the mic opens once it finishes.
@@ -1163,10 +1302,10 @@ export default function VoiceIntake() {
         responseInProgressRef.current = true;
         expectingToolCallRef.current = true;
         pendingKindRef.current = "decision";
-        commitmentQaRoundsRef.current += 1;
+        if (!qaConcludeOverrideRef.current) { decidedTurnTextRef.current = qaTurnTextRef.current; qaTurnTextRef.current = ""; }
         // Capped so the model can't keep answering forever with no forced exit — that is exactly
         // what once left the interview stuck unable to reach the real questions.
-        const safetyReached = commitmentQaRoundsRef.current > MAX_COMMITMENT_QA_ROUNDS;
+        const safetyReached = commitmentQaRoundsRef.current >= MAX_COMMITMENT_QA_ROUNDS;
         const elsewhere = ctx?.postSessionQAEnabled
           ? "that they're welcome to ask it at the end of the interview"
           : "that a team member can follow up on it";
@@ -1175,8 +1314,8 @@ export default function VoiceIntake() {
           response: {
             instructions: safetyReached
               ? `The candidate has asked several questions about the commitment model already — it's time to move on to the actual interview. Call conclude_commitment_qa now regardless of what they just said.`
-              : `The candidate just responded to being asked if they have questions about the commitment/vesting model that was just explained. Stay strictly on the commitment model. If they asked a real question about it, call answer_commitment_question and answer it using ONLY this information — never invent facts beyond it: ${COMMITMENT_INFO_TEXT}\nIf they asked about anything else (the role, the company, pay, the interview, or anything not in the information above), do NOT answer it: call answer_commitment_question with a brief, friendly reply saying that isn't covered here and ${elsewhere}. If they said no, that it makes sense, declined, or gave any closing/negative response, call conclude_commitment_qa. ${ENGLISH_REMINDER}`,
-            tools: safetyReached ? [CONCLUDE_COMMITMENT_QA_TOOL] : COMMITMENT_QA_TOOLS,
+              : `The candidate just responded to being asked if they have questions about the commitment/vesting model that was just explained. If they asked ANY question about the commitment model — how it works, vesting, release percentages, credits, Frozen or Spendable FGC, the wallet, weekly updates, payment, onboarding, or a clarification of anything just explained — call answer_commitment_question with a clear, complete answer using ONLY this information (never invent facts beyond it): ${COMMITMENT_INFO_TEXT}\nIf the information doesn't cover a commitment-model question, answer with what it does say and add that ${elsewhere}. Only if they asked about something clearly unrelated to the commitment model (the role, the company, the interview itself) call answer_commitment_question with a brief, friendly reply that this isn't covered here and ${elsewhere}. Call conclude_commitment_qa ONLY if their whole reply is clearly a no / that it makes sense / a decline, with no question in it. Never call it when a question was asked. ${ENGLISH_REMINDER}`,
+            tools: safetyReached ? [CONCLUDE_COMMITMENT_QA_TOOL] : qaConcludeOverrideRef.current ? [ANSWER_COMMITMENT_QUESTION_TOOL] : COMMITMENT_QA_TOOLS,
             tool_choice: "required",
           },
         }));
@@ -1207,6 +1346,9 @@ export default function VoiceIntake() {
         lastAnswerDurationMsRef.current = null;
         followUpCountRef.current = {};
         counterQuestionCountRef.current = {};
+        decidedTurnTextRef.current = "";
+        qaTurnTextRef.current = "";
+        qaConcludeOverrideRef.current = false;
         const qs = allQuestionsRef.current;
         qIdxRef.current = 0;
         setQIdx(0);
@@ -1216,7 +1358,28 @@ export default function VoiceIntake() {
 
       function startClosing() {
         setPhase("closing");
-        sendScriptedResponse(closingTextRef.current);
+        const channel = dcRef.current;
+        if (!channel || responseInProgressRef.current) return;
+        // The end note is usually an instruction ("Thank the candidate warmly…"), not literal
+        // text, so it's delivered as one rather than inside "say exactly".
+        responseInProgressRef.current = true;
+        expectingToolCallRef.current = false;
+        pendingKindRef.current = null;
+        micBlockedForAiRef.current = true;
+        applyMicEnabledState();
+        // Once the closing has genuinely finished being spoken (the shared response.done handler
+        // waits for the audio to go quiet), end the call and go to feedback — nobody should have
+        // to hang up after the AI says goodbye.
+        postScriptedActionRef.current = () => {
+          if (phaseRef.current === "closing") endAndSubmit();
+        };
+        channel.send(JSON.stringify({
+          type: "response.create",
+          response: {
+            instructions: `The interview is over. Close the call now: ${closingTextRef.current} Say only this closing — do not ask the candidate anything further. ${ENGLISH_REMINDER}`,
+            tool_choice: "none",
+          },
+        }));
       }
 
       // A tool-decision turn came back with no tool call (or errored). Recover per phase — the
@@ -1236,10 +1399,14 @@ export default function VoiceIntake() {
           // open decision instead of a pinned single-function call.
           requestToolDecision({ kind: "decision_retry" });
         } else {
-          // An open decision (or its retry) came back empty — safety net so a skip is never
-          // silent. Advancing is the right fallback: the model already had the chance to choose
-          // ask_follow_up_question and didn't take it.
-          performAdvance(false);
+          if (kind === "decision") {
+            // An empty decision is a glitch, not a choice — retry once before skipping the
+            // candidate's answer, which is what made the AI seem to ignore them and move on.
+            requestToolDecision({ kind: "decision_retry" });
+          } else {
+            // The retry also came back empty — advance rather than leave the call stuck.
+            performAdvance(false);
+          }
         }
       }
 
@@ -1285,12 +1452,17 @@ export default function VoiceIntake() {
 
         const channel = dcRef.current;
         if (!channel) return;
+        console.debug("[intake] tool call:", phaseRef.current === "interview"
+          ? { phase: "interview", name, args, q: qIdxRef.current + 1, answerSoFar: answersRef.current[`q${qIdxRef.current + 1}`] || "" }
+          : { phase: phaseRef.current, name, args, heard: decidedTurnTextRef.current });
 
         // Acknowledge the tool call so the API doesn't consider the turn dangling. During the
         // commitment phases give our own item an id, so it can be deleted with the rest of them.
         const outputItem: any = { type: "function_call_output", call_id: callId, output: JSON.stringify({ ok: true }) };
         if (phaseRef.current === "commitment_qa") {
-          outputItem.id = `fco_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+          // The Realtime API only accepts client-chosen item ids that start with "item_"; any
+          // other id makes it reject the item and leaves the tool call without an output.
+          outputItem.id = `item_fco${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
           commitmentItemIdsRef.current.push(outputItem.id);
         }
         channel.send(JSON.stringify({ type: "conversation.item.create", item: outputItem }));
@@ -1303,16 +1475,27 @@ export default function VoiceIntake() {
         if (name === "answer_commitment_question") {
           if (phase !== "commitment_qa") return;
           console.debug("[intake] commitment answer from model:", args);
+          commitmentQaRoundsRef.current += 1;
+          qaConcludeOverrideRef.current = false;
           const answer = String(args?.answer || "").trim() || "I'm not able to answer that here, but a team member can follow up with you on it.";
           currentAskedQuestionRef.current = COMMITMENT_QUESTIONS_FOLLOWUP_PROMPT;
           // Busy stays true until this answer has finished being spoken.
           setCommitmentBusy(true);
-          sendAnswerThenPrompt(answer, COMMITMENT_QUESTIONS_FOLLOWUP_PROMPT);
+          sendAnswerThenPrompt(answer, COMMITMENT_QUESTIONS_FOLLOWUP_PROMPT, `Commitment model information:
+${COMMITMENT_INFO_TEXT}`);
           return;
         }
 
         if (name === "conclude_commitment_qa") {
-          if (phase === "commitment_qa") enterInterviewPhase();
+          if (phase !== "commitment_qa") return;
+          if (!qaConcludeOverrideRef.current && commitmentQaRoundsRef.current < MAX_COMMITMENT_QA_ROUNDS && looksLikeQuestion(decidedTurnTextRef.current)) {
+            console.debug("[intake] conclude overridden — candidate asked:", decidedTurnTextRef.current);
+            qaConcludeOverrideRef.current = true;
+            requestCommitmentQaDecision();
+            return;
+          }
+          qaConcludeOverrideRef.current = false;
+          enterInterviewPhase();
           return;
         }
 
@@ -1320,13 +1503,23 @@ export default function VoiceIntake() {
           if (phase !== "company_qa") return;
           const answer = String(args?.answer || "").trim() || "I'm not certain about that, but a team member will follow up with you on it.";
           console.debug("[intake] company answer from model:", args);
+          qaRoundsRef.current += 1;
+          qaConcludeOverrideRef.current = false;
           currentAskedQuestionRef.current = OPEN_QA_FOLLOWUP_PROMPT;
-          sendAnswerThenPrompt(answer, OPEN_QA_FOLLOWUP_PROMPT);
+          sendAnswerThenPrompt(answer, OPEN_QA_FOLLOWUP_PROMPT, buildCompanyQaGrounding() || "(No additional information is available — say politely that a team member will follow up with details.)");
           return;
         }
 
         if (name === "conclude_qa") {
-          if (phase === "company_qa") startClosing();
+          if (phase !== "company_qa") return;
+          if (!qaConcludeOverrideRef.current && qaRoundsRef.current < MAX_QA_ROUNDS && looksLikeQuestion(decidedTurnTextRef.current)) {
+            console.debug("[intake] conclude overridden — candidate asked:", decidedTurnTextRef.current);
+            qaConcludeOverrideRef.current = true;
+            requestOpenQaDecision();
+            return;
+          }
+          qaConcludeOverrideRef.current = false;
+          startClosing();
           return;
         }
 
